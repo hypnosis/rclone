@@ -1785,11 +1785,44 @@ func (o *Object) decodeMetaDataRaw(ID, SHA1 string, Size int64, UploadTimestamp 
 	o.size = Size
 	// Use the UploadTimestamp if can't get file info
 	o.modTime = time.Time(UploadTimestamp)
-	err = o.parseTimeString(Info[timeKey])
+	timeString := Info[timeKey]
+	if timeString == "" {
+		// Files uploaded through the S3 compatible API keep their modification
+		// time in the "mtime" S3 metadata as float seconds, which B2 stores as
+		// file info. Read it so a bucket written over S3 can be synced natively
+		// without uploading everything again.
+		if s3Time, ok := parseS3Mtime(Info["mtime"]); ok {
+			o.modTime = s3Time
+			return nil
+		}
+	}
+	err = o.parseTimeString(timeString)
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+// parseS3Mtime parses the "mtime" metadata the S3 backend writes: Unix
+// seconds as a float, e.g. "1732881234.123456789".
+func parseS3Mtime(value string) (time.Time, bool) {
+	if value == "" {
+		return time.Time{}, false
+	}
+	secs, frac, _ := strings.Cut(value, ".")
+	s, err := strconv.ParseInt(secs, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	var ns int64
+	if frac != "" {
+		frac = (frac + "000000000")[:9]
+		ns, err = strconv.ParseInt(frac, 10, 64)
+		if err != nil {
+			return time.Time{}, false
+		}
+	}
+	return time.Unix(s, ns).UTC(), true
 }
 
 // decodeMetaData sets the metadata in the object from an api.File
