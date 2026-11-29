@@ -4,6 +4,7 @@ package s3
 //go:generate go run gen_setfrom.go -o setfrom.go
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/tls"
@@ -4720,16 +4721,20 @@ func (w *s3ChunkWriter) WriteChunk(ctx context.Context, chunkNumber int, reader 
 	// keep the source reads a useful size. It isn't taken from the pool,
 	// where it could wait for ever on --max-buffer-memory. A reader with
 	// WriterTo, such as a pool.RW, doesn't need one.
-	m := md5.New()
-	var (
-		currentChunkSize int64
-		err              error
-	)
-	if _, ok := reader.(io.WriterTo); ok {
-		currentChunkSize, err = io.Copy(m, reader)
-	} else {
-		currentChunkSize, err = io.CopyBuffer(m, reader, make([]byte, multipart.BufferSize))
+	hashChunk := func() (int64, []byte, error) {
+		m := md5.New()
+		var (
+			n   int64
+			err error
+		)
+		if _, ok := reader.(io.WriterTo); ok {
+			n, err = io.Copy(m, reader)
+		} else {
+			n, err = io.CopyBuffer(m, reader, make([]byte, multipart.BufferSize))
+		}
+		return n, m.Sum([]byte{}), err
 	}
+	currentChunkSize, md5sumBinary, err := hashChunk()
 	if err != nil {
 		return -1, err
 	}
@@ -4737,7 +4742,6 @@ func (w *s3ChunkWriter) WriteChunk(ctx context.Context, chunkNumber int, reader 
 	if currentChunkSize == 0 && chunkNumber != 0 {
 		return 0, nil
 	}
-	md5sumBinary := m.Sum([]byte{})
 	w.addMd5(&md5sumBinary, int64(chunkNumber))
 	md5sum := base64.StdEncoding.EncodeToString(md5sumBinary)
 
@@ -4769,6 +4773,41 @@ func (w *s3ChunkWriter) WriteChunk(ctx context.Context, chunkNumber int, reader 
 		}
 		uout, err = w.f.c.UploadPart(ctx, uploadPartReq)
 		if err != nil {
+			// BadDigest: the body sent did not match the md5 read before it - one of the two
+			// reads of the source returned different bytes. Read the chunk twice more and take
+			// the new md5 only if both reads agree, so a part is stored only when three reads
+			// (two md5s and the body the server checks) gave the same bytes. Otherwise keep the
+			// old md5 and let the next attempt try again; low level retries bound it.
+			if awsErr, ok := errors.AsType[smithy.APIError](err); ok && awsErr.ErrorCode() == "BadDigest" && uploadPartReq.ContentMD5 != nil {
+				rehash := func() ([]byte, error) {
+					if _, err := reader.Seek(0, io.SeekStart); err != nil {
+						return nil, err
+					}
+					n, sum, err := hashChunk()
+					if err == nil && n != currentChunkSize {
+						err = fmt.Errorf("chunk %d changed size from %d to %d on re-read", chunkNumber+1, currentChunkSize, n)
+					}
+					return sum, err
+				}
+				first, hashErr := rehash()
+				if hashErr != nil {
+					return false, hashErr
+				}
+				second, hashErr := rehash()
+				if hashErr != nil {
+					return false, hashErr
+				}
+				if !bytes.Equal(first, second) {
+					fs.Logf(w.o, "multipart upload: chunk %d: BadDigest, re-reads disagree (%s, %s), retrying", chunkNumber+1, hex.EncodeToString(first), hex.EncodeToString(second))
+					return true, err
+				}
+				fs.Logf(w.o, "multipart upload: chunk %d: BadDigest, md5 %s re-read twice as %s, retrying", chunkNumber+1, hex.EncodeToString(md5sumBinary), hex.EncodeToString(first))
+				md5sumBinary = first
+				w.addMd5(&md5sumBinary, int64(chunkNumber))
+				md5sum = base64.StdEncoding.EncodeToString(md5sumBinary)
+				uploadPartReq.ContentMD5 = &md5sum
+				return true, err
+			}
 			if chunkNumber <= 8 {
 				return w.f.shouldRetry(ctx, err)
 			}
