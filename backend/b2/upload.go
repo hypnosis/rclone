@@ -397,6 +397,7 @@ func (up *largeUpload) Close(ctx context.Context) error {
 		return err
 	}
 	up.info = &response
+	reportAcceptedParts(ctx, up)
 	return nil
 }
 
